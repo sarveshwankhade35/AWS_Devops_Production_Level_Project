@@ -1,0 +1,84 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Cloud Task Board</title>
+    <style>
+      body { font: 16px system-ui, sans-serif; margin: 3rem auto; max-width: 48rem; padding: 0 1rem; color: #172033; }
+      form { display: flex; gap: .5rem; margin: 1.5rem 0; }
+      input { flex: 1; padding: .7rem; }
+      button { padding: .6rem .9rem; cursor: pointer; }
+      li { display: flex; justify-content: space-between; align-items: center; gap: 1rem; padding: .8rem 0; border-bottom: 1px solid #ddd; }
+      #message { min-height: 1.5rem; color: #a12; }
+    </style>
+  </head>
+  <body>
+    <h1>Cloud Task Board</h1>
+    <p>A small production-style task API running on Amazon EKS.</p>
+    <form id="task-form">
+      <input id="task-title" maxlength="120" placeholder="What needs to be done?" required>
+      <button>Add task</button>
+    </form>
+    <p id="message" role="status"></p>
+    <ul id="tasks"></ul>
+    <script src="config.js"></script>
+    <script>
+      const apiBase = window.TASK_API_URL || "";
+      const token = window.TASK_API_TOKEN || "";
+      const headers = { "Content-Type": "application/json" };
+      if (token) headers["X-API-Token"] = token;
+
+      async function refresh() {
+        const response = await fetch(`${apiBase}/api/tasks`, { headers });
+        if (!response.ok) throw new Error(`API returned ${response.status}`);
+        const tasks = await response.json();
+        const list = document.querySelector("#tasks");
+        list.replaceChildren();
+        for (const task of tasks) {
+          const row = document.createElement("li");
+          const title = document.createElement("span");
+          title.textContent = task.title;
+          const status = document.createElement("select");
+          for (const value of ["todo", "in_progress", "done"]) {
+            const option = document.createElement("option");
+            option.value = value;
+            option.textContent = value.replace("_", " ");
+            option.selected = value === task.status;
+            status.append(option);
+          }
+          status.addEventListener("change", async () => {
+            const response = await fetch(`${apiBase}/api/tasks/${task.id}`, {
+              method: "PATCH", headers, body: JSON.stringify({ status: status.value })
+            });
+            if (!response.ok) showMessage(`Update failed (${response.status})`);
+          });
+          row.append(title, status);
+          list.append(row);
+        }
+      }
+
+      function showMessage(message) {
+        document.querySelector("#message").textContent = message;
+      }
+
+      document.querySelector("#task-form").addEventListener("submit", async (event) => {
+        event.preventDefault();
+        const input = document.querySelector("#task-title");
+        try {
+          const response = await fetch(`${apiBase}/api/tasks`, {
+            method: "POST", headers, body: JSON.stringify({ title: input.value })
+          });
+          if (!response.ok) throw new Error(`API returned ${response.status}`);
+          input.value = "";
+          showMessage("");
+          await refresh();
+        } catch (error) {
+          showMessage(error.message);
+        }
+      });
+
+      refresh().catch((error) => showMessage(error.message));
+    </script>
+  </body>
+</html>

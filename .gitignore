@@ -1,0 +1,14 @@
+.terraform/
+*.tfstate
+*.tfstate.*
+*.tfplan
+infra/terraform/daily_report.zip
+terraform.tfvars
+*.pem
+*.key
+.venv/
+__pycache__/
+.pytest_cache/
+source.zip
+frontend-deploy/
+deploy-generated/
