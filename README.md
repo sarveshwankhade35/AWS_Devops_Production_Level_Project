@@ -59,76 +59,154 @@ The CloudFront API origin is optional during the initial Terraform apply: the AL
 | ECR | Private container repository with scan-on-push. |
 | CodePipeline / CodeBuild | Upload a source ZIP to S3 to run tests and build/push a tagged image to ECR. EKS rollout remains a deliberate manual approval step. |
 
-## 3. Prerequisites
+## 3. Prerequisites: Ubuntu on AWS
 
-Use **PowerShell** from the project root (`AWS_Devops_Production_Level_Project`). Install and verify:
+Use an **Ubuntu 24.04 LTS EC2 instance as the administration host** (or an Ubuntu machine with network access to AWS). The application itself runs in EKS; this Ubuntu host is where you run Terraform, AWS CLI, Docker, `kubectl`, and Helm. Do not deploy the API directly onto the admin host.
 
-- An AWS account intended for learning, with a budget alert and permissions to create the resources/IAM roles in `infra/terraform`.
-- AWS CLI v2, Terraform 1.6+, Docker Desktop using Linux containers, `kubectl`, and Helm 3.
-- Python 3.11+ and `pip` for local tests (the container and Lambda use Python 3.12).
-- AWS credentials configured for the practice account. Do not use root credentials or commit credentials/state files.
+Create or select a small Ubuntu EC2 instance in the AWS console, restrict inbound SSH to your own IP address, and attach an instance profile for your dedicated practice operator role. Terraform needs permission to create the stack resources and IAM roles listed in `infra/terraform`; use a disposable account and a narrowly scoped role where practical. The EKS API is restricted to the host's public IPv4 address. Do not use root credentials, store long-lived access keys on the instance, or commit credentials/state files.
 
-```powershell
+Connect to the Ubuntu instance using SSH, then install the required tools:
+
+```bash
+sudo apt-get update
+sudo apt-get install -y ca-certificates curl gnupg git unzip zip python3 python3-venv python3-pip
+
+# AWS CLI v2 (x86_64 and Graviton/arm64)
+case "$(uname -m)" in
+  x86_64) AWS_CLI_ARCH=x86_64 ;;
+  aarch64|arm64) AWS_CLI_ARCH=aarch64 ;;
+  *) echo "Unsupported architecture: $(uname -m)" >&2; exit 1 ;;
+esac
+curl -fsS "https://awscli.amazonaws.com/awscli-exe-linux-${AWS_CLI_ARCH}.zip" -o /tmp/awscliv2.zip
+unzip -q /tmp/awscliv2.zip -d /tmp
+sudo /tmp/aws/install
+rm -rf /tmp/aws /tmp/awscliv2.zip
+
+# Terraform from HashiCorp's signed Ubuntu package repository
+curl -fsSL https://apt.releases.hashicorp.com/gpg |
+  sudo gpg --dearmor --yes -o /usr/share/keyrings/hashicorp-archive-keyring.gpg
+echo "deb [arch=$(dpkg --print-architecture) signed-by=/usr/share/keyrings/hashicorp-archive-keyring.gpg] https://apt.releases.hashicorp.com $(. /etc/os-release && echo "$VERSION_CODENAME") main" |
+  sudo tee /etc/apt/sources.list.d/hashicorp.list >/dev/null
+sudo chmod 0644 /usr/share/keyrings/hashicorp-archive-keyring.gpg
+
+# Docker Engine and Compose plugin
+sudo install -m 0755 -d /etc/apt/keyrings
+curl -fsSL https://download.docker.com/linux/ubuntu/gpg |
+  sudo gpg --dearmor --yes -o /etc/apt/keyrings/docker.gpg
+sudo chmod a+r /etc/apt/keyrings/docker.gpg
+echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.gpg] https://download.docker.com/linux/ubuntu $(. /etc/os-release && echo "$VERSION_CODENAME") stable" |
+  sudo tee /etc/apt/sources.list.d/docker.list >/dev/null
+
+sudo apt-get update
+sudo apt-get install -y terraform docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
+sudo systemctl enable --now docker
+sudo usermod -aG docker "$USER"
+```
+
+Install `kubectl` and Helm:
+
+```bash
+case "$(dpkg --print-architecture)" in
+  amd64) KUBECTL_ARCH=amd64 ;;
+  arm64) KUBECTL_ARCH=arm64 ;;
+  *) echo "Unsupported architecture: $(dpkg --print-architecture)" >&2; exit 1 ;;
+esac
+KUBECTL_VERSION="$(curl -fsSL https://dl.k8s.io/release/stable.txt)"
+curl -fsSLO "https://dl.k8s.io/release/${KUBECTL_VERSION}/bin/linux/${KUBECTL_ARCH}/kubectl"
+curl -fsSLO "https://dl.k8s.io/release/${KUBECTL_VERSION}/bin/linux/${KUBECTL_ARCH}/kubectl.sha256"
+echo "$(cat kubectl.sha256)  kubectl" | sha256sum --check
+sudo install -o root -g root -m 0755 kubectl /usr/local/bin/kubectl
+rm -f kubectl kubectl.sha256
+
+curl -fsSL https://baltocdn.com/helm/signing.asc |
+  gpg --dearmor --yes | sudo tee /usr/share/keyrings/helm.gpg >/dev/null
+echo "deb [arch=$(dpkg --print-architecture) signed-by=/usr/share/keyrings/helm.gpg] https://baltocdn.com/helm/stable/debian/ all main" |
+  sudo tee /etc/apt/sources.list.d/helm-stable-debian.list >/dev/null
+sudo apt-get update
+sudo apt-get install -y helm
+```
+
+Copy the project folder from your computer to the Ubuntu host using SCP/SFTP (or clone it from your own Git remote). For example, run this from a terminal on your computer, changing the key path and EC2 DNS name:
+
+```bash
+scp -i /path/to/your-ubuntu-key.pem -r \
+  ./AWS_Devops_Production_Level_Project \
+  ubuntu@YOUR_EC2_PUBLIC_DNS:~/
+```
+
+Log out of SSH and reconnect so the Docker group membership takes effect. In the new SSH session:
+
+```bash
+cd ~/AWS_Devops_Production_Level_Project
 aws --version
 terraform version
 docker version
+docker compose version
 kubectl version --client
 helm version
-python --version
+python3 --version
 aws sts get-caller-identity
 ```
 
-If a command is not found, install that tool before continuing. Check that the selected AWS region supports EKS 1.35 and that your account has sufficient EKS/VPC/EC2 quotas.
+If you are using Ubuntu outside EC2, configure AWS IAM Identity Center with `aws configure sso` instead of saving long-lived access keys. Check that the selected region supports EKS 1.35 and that the account has sufficient EKS/VPC/EC2 quotas. The Ubuntu EC2 admin host itself is billable; stop or terminate it when you no longer need it.
 
 ## 4. Run locally first
 
-The local stack uses Docker Compose and DynamoDB Local; it does not create AWS resources.
+From the project root on Ubuntu, the local stack uses Docker Compose and DynamoDB Local; it does not create AWS resources.
 
-```powershell
-python -m venv .venv
-.\.venv\Scripts\Activate.ps1
-python -m pip install -r .\app\requirements.txt pytest
-python -m pytest .\app\tests -q
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install -r app/requirements.txt pytest
+python -m pytest app/tests -q
 docker compose up --build
 ```
 
-In another PowerShell window:
+In a second SSH session (or a second terminal):
 
-```powershell
-Invoke-RestMethod http://localhost:8080/healthz
-Invoke-RestMethod -Method Post -Uri http://localhost:8080/api/tasks `
-  -ContentType "application/json" -Body '{"title":"Practice DynamoDB"}'
-Invoke-RestMethod http://localhost:8080/api/tasks
+```bash
+curl --fail http://localhost:8080/healthz
+curl --fail --request POST http://localhost:8080/api/tasks \
+  --header 'Content-Type: application/json' \
+  --data '{"title":"Practice DynamoDB"}'
+curl --fail http://localhost:8080/api/tasks
 ```
 
-Open `http://localhost:8080/api/tasks` to inspect the local JSON API. The static UI is served separately in AWS in the deployment steps below. Stop local containers with `Ctrl+C`, then:
+Open an SSH tunnel if you want to view the local API from your own computer:
 
-```powershell
+```bash
+ssh -L 8080:localhost:8080 ubuntu@YOUR_EC2_PUBLIC_DNS
+```
+
+Then visit `http://localhost:8080/api/tasks` on your computer to inspect the local JSON API. The static UI is served separately in AWS in the deployment steps below. Stop the local containers with `Ctrl+C`, then run:
+
+```bash
 docker compose down
 ```
 
 ## 5. Configure and create the AWS foundation
 
-From the project root, restrict the EKS Kubernetes API endpoint to your current public IPv4 address. If your network changes, update `admin_cidr` and re-apply Terraform.
+Run all commands from the **project root on Ubuntu**. Restrict the EKS Kubernetes API endpoint to the admin host's current public IPv4 address. If the address changes, update `admin_cidr` and re-apply Terraform.
 
-```powershell
-$Region = "us-east-1"
-$MyIp = (Invoke-RestMethod -Uri "https://checkip.amazonaws.com").Trim()
-$AdminCidr = "$MyIp/32"
+```bash
+export AWS_REGION="us-east-1"
+MY_IP="$(curl -fsS https://checkip.amazonaws.com | tr -d '\r\n')"
+export ADMIN_CIDR="${MY_IP}/32"
 
-@"
-aws_region = "$Region"
-admin_cidr = "$AdminCidr"
+cat > infra/terraform/terraform.tfvars <<EOF
+aws_region = "${AWS_REGION}"
+admin_cidr = "${ADMIN_CIDR}"
 node_desired_size = 2
 api_origin_domain = ""
 app_domain = ""
 route53_zone_id = ""
-"@ | Set-Content -Encoding ascii .\infra\terraform\terraform.tfvars
+EOF
+chmod 600 infra/terraform/terraform.tfvars
 
 terraform -chdir=infra/terraform init
 terraform -chdir=infra/terraform fmt -check
 terraform -chdir=infra/terraform validate
-terraform -chdir=infra/terraform plan -out practice.tfplan
+terraform -chdir=infra/terraform plan -out=practice.tfplan
 terraform -chdir=infra/terraform apply practice.tfplan
 ```
 
@@ -138,14 +216,14 @@ If you own a domain and already have its **public Route 53 hosted zone**, set `a
 
 Inspect outputs:
 
-```powershell
+```bash
 terraform -chdir=infra/terraform output
-$ClusterName = terraform -chdir=infra/terraform output -raw cluster_name
-$VpcId = terraform -chdir=infra/terraform output -raw vpc_id
-$TableName = terraform -chdir=infra/terraform output -raw tasks_table_name
-$EcrUri = terraform -chdir=infra/terraform output -raw ecr_repository_url
-$Region = terraform -chdir=infra/terraform output -raw aws_region
-aws eks update-kubeconfig --region $Region --name $ClusterName
+export CLUSTER_NAME="$(terraform -chdir=infra/terraform output -raw cluster_name)"
+export VPC_ID="$(terraform -chdir=infra/terraform output -raw vpc_id)"
+export TABLE_NAME="$(terraform -chdir=infra/terraform output -raw tasks_table_name)"
+export ECR_URI="$(terraform -chdir=infra/terraform output -raw ecr_repository_url)"
+export AWS_REGION="$(terraform -chdir=infra/terraform output -raw aws_region)"
+aws eks update-kubeconfig --region "$AWS_REGION" --name "$CLUSTER_NAME"
 kubectl get nodes
 ```
 
@@ -155,38 +233,40 @@ Terraform creates two private worker subnets and one NAT Gateway shared by them.
 
 Cluster Autoscaler watches pending pods and adjusts the managed node-group ASG; HPA scales the app pods. The Terraform-created IAM roles use EKS OIDC/IRSA rather than static AWS access keys.
 
-```powershell
+```bash
 helm repo add metrics-server https://kubernetes-sigs.github.io/metrics-server/
 helm repo update
-helm upgrade --install metrics-server metrics-server/metrics-server `
+helm upgrade --install metrics-server metrics-server/metrics-server \
   --namespace kube-system --create-namespace
 
-$AutoscalerRole = terraform -chdir=infra/terraform output -raw cluster_autoscaler_role_arn
-kubectl create serviceaccount cluster-autoscaler -n kube-system
-kubectl annotate serviceaccount cluster-autoscaler -n kube-system `
-  "eks.amazonaws.com/role-arn=$AutoscalerRole"
+AUTOSCALER_ROLE="$(terraform -chdir=infra/terraform output -raw cluster_autoscaler_role_arn)"
+kubectl create serviceaccount cluster-autoscaler -n kube-system \
+  --dry-run=client -o yaml | kubectl apply -f -
+kubectl annotate serviceaccount cluster-autoscaler -n kube-system \
+  "eks.amazonaws.com/role-arn=${AUTOSCALER_ROLE}" --overwrite
 helm repo add autoscaler https://kubernetes.github.io/autoscaler
 helm repo update
-helm upgrade --install cluster-autoscaler autoscaler/cluster-autoscaler `
-  --namespace kube-system `
-  --set "autoDiscovery.clusterName=$ClusterName" `
-  --set "awsRegion=$Region" `
-  --set image.tag=v1.35.0 `
-  --set rbac.serviceAccount.create=false `
+helm upgrade --install cluster-autoscaler autoscaler/cluster-autoscaler \
+  --namespace kube-system \
+  --set "autoDiscovery.clusterName=${CLUSTER_NAME}" \
+  --set "awsRegion=${AWS_REGION}" \
+  --set image.tag=v1.35.0 \
+  --set rbac.serviceAccount.create=false \
   --set rbac.serviceAccount.name=cluster-autoscaler
 
-$LbRole = terraform -chdir=infra/terraform output -raw load_balancer_controller_role_arn
-kubectl create serviceaccount aws-load-balancer-controller -n kube-system
-kubectl annotate serviceaccount aws-load-balancer-controller -n kube-system `
-  "eks.amazonaws.com/role-arn=$LbRole"
+LB_ROLE="$(terraform -chdir=infra/terraform output -raw load_balancer_controller_role_arn)"
+kubectl create serviceaccount aws-load-balancer-controller -n kube-system \
+  --dry-run=client -o yaml | kubectl apply -f -
+kubectl annotate serviceaccount aws-load-balancer-controller -n kube-system \
+  "eks.amazonaws.com/role-arn=${LB_ROLE}" --overwrite
 helm repo add eks https://aws.github.io/eks-charts
 helm repo update
-helm upgrade --install aws-load-balancer-controller eks/aws-load-balancer-controller `
-  --namespace kube-system `
-  --set "clusterName=$ClusterName" `
-  --set "region=$Region" `
-  --set "vpcId=$VpcId" `
-  --set serviceAccount.create=false `
+helm upgrade --install aws-load-balancer-controller eks/aws-load-balancer-controller \
+  --namespace kube-system \
+  --set "clusterName=${CLUSTER_NAME}" \
+  --set "region=${AWS_REGION}" \
+  --set "vpcId=${VPC_ID}" \
+  --set serviceAccount.create=false \
   --set serviceAccount.name=aws-load-balancer-controller
 
 kubectl get deployments -n kube-system
@@ -196,43 +276,45 @@ The controller chart and metrics-server are installed from their upstream Helm r
 
 ## 7. Build and deploy the Task Board API
 
-For the first image, build and push from Docker Desktop. EKS worker nodes pull from ECR using their node role.
+For the first image, build and push from the Ubuntu host. EKS worker nodes pull from ECR using their node role.
 
-```powershell
-$AccountId = aws sts get-caller-identity --query Account --output text
-$EcrHost = "$AccountId.dkr.ecr.$Region.amazonaws.com"
-aws ecr get-login-password --region $Region | docker login --username AWS --password-stdin $EcrHost
-docker build -f .\app\Dockerfile -t "${EcrUri}:initial" .\app
-docker push "${EcrUri}:initial"
-docker tag "${EcrUri}:initial" "${EcrUri}:latest"
-docker push "${EcrUri}:latest"
+```bash
+AWS_ACCOUNT_ID="$(aws sts get-caller-identity --query Account --output text)"
+ECR_HOST="${AWS_ACCOUNT_ID}.dkr.ecr.${AWS_REGION}.amazonaws.com"
+aws ecr get-login-password --region "$AWS_REGION" |
+  docker login --username AWS --password-stdin "$ECR_HOST"
+docker build -f app/Dockerfile -t "${ECR_URI}:initial" app
+docker push "${ECR_URI}:initial"
+docker tag "${ECR_URI}:initial" "${ECR_URI}:latest"
+docker push "${ECR_URI}:latest"
 ```
 
 Create rendered manifests without editing the source YAML:
 
-```powershell
-$Generated = ".\deploy-generated"
-New-Item -ItemType Directory -Force $Generated | Out-Null
-$AppRole = terraform -chdir=infra/terraform output -raw app_irsa_role_arn
-$WafArn = terraform -chdir=infra/terraform output -raw regional_waf_arn
-$EfsId = terraform -chdir=infra/terraform output -raw efs_file_system_id
+```bash
+mkdir -p deploy-generated
+APP_ROLE_ARN="$(terraform -chdir=infra/terraform output -raw app_irsa_role_arn)"
+REGIONAL_WAF_ARN="$(terraform -chdir=infra/terraform output -raw regional_waf_arn)"
+EFS_ID="$(terraform -chdir=infra/terraform output -raw efs_file_system_id)"
 
-(Get-Content .\k8s\service-account.yaml -Raw).Replace("__APP_ROLE_ARN__", $AppRole) |
-  Set-Content -Encoding ascii "$Generated\service-account.yaml"
-(Get-Content .\k8s\deployment.yaml -Raw).Replace("__IMAGE_URI__", $EcrUri).Replace("__TABLE_NAME__", $TableName).Replace("__AWS_REGION__", $Region) |
-  Set-Content -Encoding ascii "$Generated\deployment.yaml"
-(Get-Content .\k8s\ingress.yaml -Raw).Replace("__REGIONAL_WAF_ARN__", $WafArn) |
-  Set-Content -Encoding ascii "$Generated\ingress.yaml"
-(Get-Content .\k8s\efs-storage.yaml -Raw).Replace("__EFS_ID__", $EfsId) |
-  Set-Content -Encoding ascii "$Generated\efs-storage.yaml"
+sed "s|__APP_ROLE_ARN__|${APP_ROLE_ARN}|g" \
+  k8s/service-account.yaml > deploy-generated/service-account.yaml
+sed -e "s|__IMAGE_URI__|${ECR_URI}|g" \
+    -e "s|__TABLE_NAME__|${TABLE_NAME}|g" \
+    -e "s|__AWS_REGION__|${AWS_REGION}|g" \
+  k8s/deployment.yaml > deploy-generated/deployment.yaml
+sed "s|__REGIONAL_WAF_ARN__|${REGIONAL_WAF_ARN}|g" \
+  k8s/ingress.yaml > deploy-generated/ingress.yaml
+sed "s|__EFS_ID__|${EFS_ID}|g" \
+  k8s/efs-storage.yaml > deploy-generated/efs-storage.yaml
 
-kubectl apply -f .\k8s\namespace.yaml
-kubectl apply -f "$Generated\service-account.yaml"
-kubectl apply -f "$Generated\deployment.yaml"
-kubectl apply -f .\k8s\service.yaml
-kubectl apply -f .\k8s\storageclass-gp3.yaml
-kubectl apply -f .\k8s\hpa.yaml
-kubectl apply -f "$Generated\ingress.yaml"
+kubectl apply -f k8s/namespace.yaml
+kubectl apply -f deploy-generated/service-account.yaml
+kubectl apply -f deploy-generated/deployment.yaml
+kubectl apply -f k8s/service.yaml
+kubectl apply -f k8s/storageclass-gp3.yaml
+kubectl apply -f k8s/hpa.yaml
+kubectl apply -f deploy-generated/ingress.yaml
 kubectl rollout status deployment/taskboard-api -n taskboard --timeout=10m
 kubectl get pods,svc,ingress,hpa -n taskboard
 ```
@@ -241,27 +323,28 @@ The API gets DynamoDB permissions only from its IRSA role. `/healthz` is a liven
 
 Wait for the Ingress to show an ALB hostname:
 
-```powershell
+```bash
 kubectl get ingress taskboard -n taskboard --watch
 ```
 
 Stop watching with `Ctrl+C` after `ADDRESS` is populated. Connect CloudFront to that ALB origin; this reconfigures the existing distribution and can take several minutes:
 
-```powershell
-$AlbHost = (kubectl get ingress taskboard -n taskboard -o jsonpath='{.status.loadBalancer.ingress[0].hostname}').Trim()
-$TfvarsPath = ".\infra\terraform\terraform.tfvars"
-$Tfvars = Get-Content $TfvarsPath -Raw
-$Tfvars = $Tfvars -replace 'api_origin_domain = ""', "api_origin_domain = `"$AlbHost`""
-Set-Content -Path $TfvarsPath -Value $Tfvars -Encoding ascii
+```bash
+ALB_HOST="$(kubectl get ingress taskboard -n taskboard \
+  -o jsonpath='{.status.loadBalancer.ingress[0].hostname}')"
+sed -i "s|^api_origin_domain = \"\"$|api_origin_domain = \"${ALB_HOST}\"|" \
+  infra/terraform/terraform.tfvars
 terraform -chdir=infra/terraform apply
-$DistributionId = terraform -chdir=infra/terraform output -raw cloudfront_distribution_id
-aws cloudfront wait distribution-deployed --id $DistributionId
+export DISTRIBUTION_ID="$(terraform -chdir=infra/terraform output -raw cloudfront_distribution_id)"
+aws cloudfront wait distribution-deployed --id "$DISTRIBUTION_ID"
 ```
 
 With a configured `app_domain`, the UI URL is that hostname; otherwise:
 
-```powershell
-$UiUrl = "https://$(terraform -chdir=infra/terraform output -raw cloudfront_domain)"
+```bash
+export UI_URL="https://$(terraform -chdir=infra/terraform output -raw cloudfront_domain)"
+# If you configured app_domain, use that hostname instead:
+# export UI_URL="https://tasks.example.com"
 ```
 
 CloudFront serves the UI from S3 and forwards `/api/*` to the ALB. The UI calls the same hostname, so it does not need a separate API URL or browser CORS exception.
@@ -270,26 +353,26 @@ CloudFront serves the UI from S3 and forwards `/api/*` to the ALB. The UI calls 
 
 Wait for the distribution update to finish before testing. Upload the static files and invalidate cached content:
 
-```powershell
-$WebBucket = terraform -chdir=infra/terraform output -raw frontend_bucket
-$DistributionId = terraform -chdir=infra/terraform output -raw cloudfront_distribution_id
-aws s3 sync .\app\static "s3://$WebBucket" --delete
-aws cloudfront create-invalidation --distribution-id $DistributionId --paths "/*"
+```bash
+WEB_BUCKET="$(terraform -chdir=infra/terraform output -raw frontend_bucket)"
+aws s3 sync app/static "s3://${WEB_BUCKET}" --delete
+aws cloudfront create-invalidation --distribution-id "$DISTRIBUTION_ID" --paths '/*'
 ```
 
-Open `$UiUrl` in a browser, create a task, and change its status. API checks:
+Open `$UI_URL` in a browser, create a task, and change its status. API checks:
 
-```powershell
-Invoke-RestMethod -Uri "$UiUrl/api/tasks"
-Invoke-RestMethod -Method Post -Uri "$UiUrl/api/tasks" `
-  -ContentType "application/json" -Body '{"title":"Verify the production-style flow"}'
+```bash
+curl --fail "$UI_URL/api/tasks"
+curl --fail --request POST "$UI_URL/api/tasks" \
+  --header 'Content-Type: application/json' \
+  --data '{"title":"Verify the production-style flow"}'
 kubectl logs -n taskboard deployment/taskboard-api --tail=50
-aws dynamodb scan --table-name $TableName --region $Region
+aws dynamodb scan --table-name "$TABLE_NAME" --region "$AWS_REGION"
 ```
 
 If an API call fails, check the pod readiness and ALB target health before changing infrastructure:
 
-```powershell
+```bash
 kubectl describe pods -n taskboard
 kubectl describe ingress taskboard -n taskboard
 kubectl logs -n kube-system deployment/aws-load-balancer-controller --tail=100
@@ -301,10 +384,10 @@ kubectl logs -n kube-system deployment/aws-load-balancer-controller --tail=100
 
 These are deliberately standalone claims so the API does not depend on a volume. EBS is `ReadWriteOnce`; EFS is shared `ReadWriteMany`. EBS provisioning requires a pod consumer because the StorageClass waits for a node placement.
 
-```powershell
-kubectl apply -f .\k8s\ebs-claim.yaml
-kubectl apply -f "$Generated\efs-storage.yaml"
-kubectl apply -f .\k8s\storage-smoke.yaml
+```bash
+kubectl apply -f k8s/ebs-claim.yaml
+kubectl apply -f deploy-generated/efs-storage.yaml
+kubectl apply -f k8s/storage-smoke.yaml
 kubectl wait --for=condition=Ready pod/ebs-smoke pod/efs-smoke -n taskboard --timeout=10m
 kubectl exec -n taskboard ebs-smoke -- cat /data/mounted.txt
 kubectl exec -n taskboard efs-smoke -- cat /shared/mounted.txt
@@ -313,59 +396,59 @@ kubectl get pvc -n taskboard
 
 To practice an NLB as an alternative to the Ingress ALB (creates a second billable public load balancer):
 
-```powershell
-kubectl apply -f .\k8s\nlb-service.yaml
+```bash
+kubectl apply -f k8s/nlb-service.yaml
 kubectl get service taskboard-api-nlb -n taskboard --watch
 ```
 
 Stop watching when `EXTERNAL-IP` is populated. Remove the NLB after the experiment:
 
-```powershell
-kubectl delete -f .\k8s\nlb-service.yaml
+```bash
+kubectl delete -f k8s/nlb-service.yaml
 ```
 
 ### Lambda, EventBridge, and Secrets Manager
 
 The EventBridge rule invokes a Lambda once per day. It counts DynamoDB records and signs the report with a random key stored in Secrets Manager; the key itself is never logged.
 
-```powershell
-$LambdaName = terraform -chdir=infra/terraform output -raw daily_report_lambda_name
-New-Item -ItemType Directory -Force .\deploy-generated | Out-Null
-"{}" | Set-Content -Encoding ascii .\deploy-generated\lambda-input.json
-aws lambda invoke --function-name $LambdaName --region $Region `
-  --payload fileb://deploy-generated/lambda-input.json `
-  .\deploy-generated\lambda-result.json
-Get-Content .\deploy-generated\lambda-result.json
+```bash
+LAMBDA_NAME="$(terraform -chdir=infra/terraform output -raw daily_report_lambda_name)"
+mkdir -p deploy-generated
+printf '{}' > deploy-generated/lambda-input.json
+aws lambda invoke --function-name "$LAMBDA_NAME" --region "$AWS_REGION" \
+  --payload fileb://deploy-generated/lambda-input.json \
+  deploy-generated/lambda-result.json
+cat deploy-generated/lambda-result.json
 ```
 
 The first successful invocation creates the signing-key value in Secrets Manager. The app's table name is in Parameter Store:
 
-```powershell
-$ParameterName = terraform -chdir=infra/terraform output -raw tasks_table_parameter
-aws ssm get-parameter --name $ParameterName --region $Region
+```bash
+PARAMETER_NAME="$(terraform -chdir=infra/terraform output -raw tasks_table_parameter)"
+aws ssm get-parameter --name "$PARAMETER_NAME" --region "$AWS_REGION"
 ```
 
 ### CodePipeline / CodeBuild / ECR
 
 The pipeline uses an S3 ZIP source (so no GitHub connection or external credential is needed). It runs the tests, builds the container in privileged CodeBuild, and pushes both a unique build-number tag and `latest` to ECR. It intentionally does **not** deploy to EKS automatically.
 
-```powershell
-$SourceBucket = terraform -chdir=infra/terraform output -raw pipeline_source_bucket
-Compress-Archive -Path .\app -DestinationPath .\source.zip -Force
-aws s3 cp .\source.zip "s3://$SourceBucket/source.zip" --region $Region
-$PipelineName = terraform -chdir=infra/terraform output -raw pipeline_name
-aws codepipeline get-pipeline-state --name $PipelineName --region $Region
+```bash
+SOURCE_BUCKET="$(terraform -chdir=infra/terraform output -raw pipeline_source_bucket)"
+zip -r source.zip app -x '*/__pycache__/*' '*.pyc'
+aws s3 cp source.zip "s3://${SOURCE_BUCKET}/source.zip" --region "$AWS_REGION"
+PIPELINE_NAME="$(terraform -chdir=infra/terraform output -raw pipeline_name)"
+aws codepipeline get-pipeline-state --name "$PIPELINE_NAME" --region "$AWS_REGION"
 ```
 
 Wait until the pipeline's Build stage is `Succeeded`, then roll out the immutable image tag it produced:
 
-```powershell
-$BuildId = aws codebuild list-builds-for-project `
-  --project-name "$PipelineName" --sort-order DESCENDING `
-  --query 'ids[0]' --output text --region $Region
-$BuildNumber = aws codebuild batch-get-builds --ids $BuildId `
-  --query 'builds[0].buildNumber' --output text --region $Region
-kubectl set image deployment/taskboard-api "api=${EcrUri}:$BuildNumber" -n taskboard
+```bash
+BUILD_ID="$(aws codebuild list-builds-for-project \
+  --project-name "$PIPELINE_NAME" --sort-order DESCENDING \
+  --query 'ids[0]' --output text --region "$AWS_REGION")"
+BUILD_NUMBER="$(aws codebuild batch-get-builds --ids "$BUILD_ID" \
+  --query 'builds[0].buildNumber' --output text --region "$AWS_REGION")"
+kubectl set image deployment/taskboard-api "api=${ECR_URI}:${BUILD_NUMBER}" -n taskboard
 kubectl rollout status deployment/taskboard-api -n taskboard
 ```
 
@@ -375,9 +458,9 @@ For repeat builds, create a fresh ZIP and upload it to the same `source.zip` key
 
 - **CloudWatch:** EKS control-plane logs, Lambda and CodeBuild logs, plus WAF metrics are enabled. Inspect them in the AWS console or:
 
-  ```powershell
-  aws logs tail "/aws/eks/$ClusterName/cluster" --since 1h --region $Region
-  aws logs tail "/aws/lambda/$LambdaName" --since 1h --region $Region
+  ```bash
+  aws logs tail "/aws/eks/${CLUSTER_NAME}/cluster" --since 1h --region "$AWS_REGION"
+  aws logs tail "/aws/lambda/${LAMBDA_NAME}" --since 1h --region "$AWS_REGION"
   ```
 
 - **CloudTrail:** the multi-region management-event trail writes to the private bucket shown by `terraform output cloudtrail_bucket`. Verify `IsLogging` in the CloudTrail console.
@@ -390,13 +473,13 @@ For repeat builds, create a fresh ZIP and upload it to the same `source.zip` key
 
 Observe the pod and node counts:
 
-```powershell
+```bash
 kubectl get hpa,pods,nodes -n taskboard --watch
 ```
 
 Generate load from a separate terminal using a tool such as `hey` or `k6`, then observe HPA behavior. If pods remain pending after node capacity is exhausted, inspect the Cluster Autoscaler logs:
 
-```powershell
+```bash
 kubectl logs -n kube-system deployment/cluster-autoscaler --tail=100
 kubectl describe hpa taskboard-api -n taskboard
 ```
@@ -405,7 +488,7 @@ The app HPA range is 2–6 pods; the node group ASG range is 1–4 `t3.small` in
 
 ## 11. Troubleshooting checklist
 
-```powershell
+```bash
 aws sts get-caller-identity
 kubectl get nodes
 kubectl get pods,svc,ingress,hpa -n taskboard
@@ -428,9 +511,9 @@ terraform -chdir=infra/terraform plan
 
 Delete Kubernetes-created load balancers and PVCs before deleting the EKS cluster. This prevents orphaned ALBs/NLBs and releases EBS/EFS claims.
 
-```powershell
-kubectl delete -f .\k8s\nlb-service.yaml --ignore-not-found
-kubectl delete -f .\k8s\storage-smoke.yaml --ignore-not-found
+```bash
+kubectl delete -f k8s/nlb-service.yaml --ignore-not-found=true
+kubectl delete -f k8s/storage-smoke.yaml --ignore-not-found=true
 kubectl delete namespace taskboard --wait=true
 terraform -chdir=infra/terraform destroy
 ```
