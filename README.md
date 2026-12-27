@@ -29,7 +29,7 @@ EFS CSI -> encrypted shared EFS filesystem (ReadWriteMany)
 
 EventBridge schedule -> Lambda -> DynamoDB count + Secrets Manager HMAC key
 CodePipeline (S3 source ZIP) -> CodeBuild/tests/Docker build -> ECR
-CloudTrail -> private S3 audit bucket; GuardDuty analyzes account activity
+CloudTrail -> private S3 audit bucket; optional GuardDuty analyzes account activity
 SSM Parameter Store -> non-secret application configuration
 KMS -> encryption for DynamoDB, ECR, EFS, Secrets Manager, and pipeline artifacts
 ```
@@ -54,7 +54,7 @@ The CloudFront API origin is optional during the initial Terraform apply: the AL
 | IAM | Separate least-purpose roles for EKS, nodes, API/DynamoDB (IRSA), controllers, Lambda, CodeBuild, and CodePipeline. |
 | Secrets Manager / SSM | Lambda creates and uses a signing key in Secrets Manager; the table name is stored in Parameter Store. |
 | KMS | Customer-managed key for DynamoDB, ECR, EFS, Secrets Manager, and CodePipeline artifacts. |
-| WAF / GuardDuty | Managed common-rule and rate-limit ACLs for CloudFront and ALB; GuardDuty detector enabled. |
+| WAF / GuardDuty | Managed common-rule and rate-limit ACLs for CloudFront and ALB; GuardDuty detector is optional and disabled by default because account/region subscription and billing eligibility vary. |
 | CloudWatch / CloudTrail | EKS control-plane, Lambda and CodeBuild logs; WAF metrics; account audit events delivered to S3. |
 | ECR | Private container repository with scan-on-push. |
 | CodePipeline / CodeBuild | Upload a source ZIP to S3 to run tests and build/push a tagged image to ECR. EKS rollout remains a deliberate manual approval step. |
@@ -126,7 +126,26 @@ sudo apt-get update
 sudo apt-get install -y helm
 ```
 
-Copy the project folder from your computer to the Ubuntu host using SCP/SFTP (or clone it from your own Git remote). For example, run this from a terminal on your computer, changing the key path and EC2 DNS name:
+Get the project onto the Ubuntu host using **one** of these methods.
+
+Clone a public GitHub repository once from the EC2 terminal:
+
+```bash
+cd ~
+git clone https://github.com/sarveshwankhade35/AWS_Devops_Production_Level_Project.git
+cd ~/AWS_Devops_Production_Level_Project
+```
+
+Do not run `git init`, add `origin`, or create a branch after `git clone`; clone already sets these up. If the directory already exists, do not delete it to clone again. Check it first:
+
+```bash
+cd ~/AWS_Devops_Production_Level_Project
+git status --short --branch
+```
+
+Use `git pull --ff-only` only after the updated project files have been committed and pushed to that remote. A fresh clone will not include unpushed changes.
+
+Alternatively, copy the folder from your computer using SCP/SFTP. Run this from a terminal on your computer (not from the EC2 shell), changing the key path and EC2 DNS name:
 
 ```bash
 scp -i /path/to/your-ubuntu-key.pem -r \
@@ -134,7 +153,7 @@ scp -i /path/to/your-ubuntu-key.pem -r \
   ubuntu@YOUR_EC2_PUBLIC_DNS:~/
 ```
 
-Log out of SSH and reconnect so the Docker group membership takes effect. In the new SSH session:
+Log out of SSH and reconnect so the Docker group membership takes effect (or run `newgrp docker` to open a shell with the new group). Docker group membership grants root-equivalent access to the host. In the new SSH session:
 
 ```bash
 cd ~/AWS_Devops_Production_Level_Project
@@ -148,7 +167,7 @@ python3 --version
 aws sts get-caller-identity
 ```
 
-If you are using Ubuntu outside EC2, configure AWS IAM Identity Center with `aws configure sso` instead of saving long-lived access keys. Check that the selected region supports EKS 1.35 and that the account has sufficient EKS/VPC/EC2 quotas. The Ubuntu EC2 admin host itself is billable; stop or terminate it when you no longer need it.
+If `aws sts get-caller-identity` reports `Unable to locate credentials`, attach an EC2 instance profile to this instance with the permissions needed to manage this practice stack, then retry. Do not paste access keys into the terminal or use `aws configure` with long-lived IAM user keys. If you are using Ubuntu outside EC2, use `aws configure sso` with IAM Identity Center. Check that the selected region supports EKS 1.35 and that the account has sufficient EKS/VPC/EC2 quotas. The Ubuntu EC2 admin host itself is billable; stop or terminate it when you no longer need it.
 
 ## 4. Run locally first
 
@@ -200,6 +219,7 @@ node_desired_size = 2
 api_origin_domain = ""
 app_domain = ""
 route53_zone_id = ""
+enable_guardduty = false
 EOF
 chmod 600 infra/terraform/terraform.tfvars
 
@@ -210,7 +230,9 @@ terraform -chdir=infra/terraform plan -out=practice.tfplan
 terraform -chdir=infra/terraform apply practice.tfplan
 ```
 
-Read the plan before applying it. `admin_cidr` must be a single IPv4 CIDR such as `203.0.113.4/32`; do not use `0.0.0.0/0`. Terraform state is local in this exercise and contains infrastructure metadata. Keep it private and never commit it. A real team should use a secured remote state backend with locking and backups.
+Read the plan before applying it. `admin_cidr` must be a single IPv4 CIDR such as `203.0.113.4/32`; do not use `0.0.0.0/0`. Terraform state is local in this exercise and contains infrastructure metadata. Keep it private, back it up securely, and never delete the project directory while resources exist. A real team should use a secured remote state backend with locking and backups. If you delete/re-clone the directory and lose its state, **do not run `terraform apply` or `terraform destroy`** until the original state is restored or the existing AWS resources are safely imported.
+
+GuardDuty is disabled by default. If your account is eligible and GuardDuty has been enabled for this account and region, opt in by setting `enable_guardduty = true` in `terraform.tfvars`, then run `terraform plan` and review it before applying. If AWS returns `SubscriptionRequiredException`, leave it false; the rest of the stack does not depend on GuardDuty.
 
 If you own a domain and already have its **public Route 53 hosted zone**, set `app_domain` to the hostname (for example `tasks.example.com`) and `route53_zone_id` to that zone ID before the first apply. Terraform requests and validates an ACM certificate in `us-east-1`, then creates the Route 53 alias to CloudFront. Otherwise leave both empty and use the CloudFront hostname.
 
@@ -464,7 +486,7 @@ For repeat builds, create a fresh ZIP and upload it to the same `source.zip` key
   ```
 
 - **CloudTrail:** the multi-region management-event trail writes to the private bucket shown by `terraform output cloudtrail_bucket`. Verify `IsLogging` in the CloudTrail console.
-- **GuardDuty:** a detector is enabled in the selected region. Review findings in the GuardDuty console; findings depend on account activity and are not guaranteed to appear during the exercise.
+- **GuardDuty:** optional and disabled by default. Set `enable_guardduty = true` only when your account is eligible and subscribed in the target region; AWS may return `SubscriptionRequiredException` otherwise.
 - **WAF:** the regional ACL protects the ALB and the CloudFront-scope ACL protects CloudFront. Inspect sampled requests and CloudWatch metrics; the rate rule blocks an IP after the configured request threshold.
 - **Route 53:** when both `app_domain` and `route53_zone_id` are supplied, Terraform creates DNS validation records and a CloudFront alias record. Leave both blank if you do not own a domain/hosted zone.
 - **KMS:** the customer-managed key encrypts the supported resources listed above. Terraform schedules the key for deletion during teardown using the configured seven-day waiting period.
@@ -498,6 +520,13 @@ kubectl logs -n kube-system deployment/aws-load-balancer-controller --tail=100
 terraform -chdir=infra/terraform plan
 ```
 
+- **Docker socket permission denied:** run `sudo usermod -aG docker "$USER"`, then log out and reconnect or run `newgrp docker`. Verify `docker version` shows both Client and Server before using Compose.
+- **`helm: command not found`:** complete the Helm installation commands in section 3, then verify with `helm version`.
+- **AWS `NoCredentials`:** attach an EC2 instance profile to the admin host and verify with `aws sts get-caller-identity`. Avoid long-lived IAM user keys.
+- **GuardDuty `SubscriptionRequiredException`:** keep `enable_guardduty = false` (the default). Do not comment out only the Terraform resource header; the complete block must remain intact.
+- **Terraform `Unsupported argument` after editing GuardDuty:** restore the original complete `aws_guardduty_detector` block and set `enable_guardduty = false` instead of deleting only its first line. Run `terraform fmt -check` and `terraform validate` before planning.
+- **Terraform state was deleted while re-cloning:** stop before `apply`/`destroy`. Restore the matching state backup or follow a deliberate resource-import/recovery procedure; a new empty state cannot safely manage resources already created in AWS.
+- **Local Compose image/init failure:** use the project’s current `docker-compose.yml`, `app/Dockerfile`, and `app/init_dynamodb.py`. The initializer is built from the app image and does not pull a separate AWS CLI image.
 - **EKS API timeout:** check your current public IP against `admin_cidr`, your VPN, and the endpoint security-group/network path.
 - **Pods cannot pull the image:** verify the image URI/tag and that the node role has ECR read access.
 - **`/readyz` fails:** check `TASKS_TABLE`, the API IRSA annotation, OIDC trust subject, and DynamoDB IAM policy.

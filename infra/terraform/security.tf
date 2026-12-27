@@ -15,6 +15,7 @@ resource "aws_ssm_parameter" "tasks_table" {
 }
 
 resource "aws_guardduty_detector" "main" {
+  count  = var.enable_guardduty ? 1 : 0
   enable = true
   tags   = local.tags
 }

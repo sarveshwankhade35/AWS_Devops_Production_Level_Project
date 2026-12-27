@@ -54,3 +54,9 @@ variable "lambda_schedule" {
   type        = string
   default     = "rate(1 day)"
 }
+
+variable "enable_guardduty" {
+  description = "Create a GuardDuty detector. Enable only after GuardDuty is available and subscribed for this account and region."
+  type        = bool
+  default     = false
+}
